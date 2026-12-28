@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import subprocess
+import time
 import sys
 import urllib.error
 import urllib.parse
@@ -39,8 +40,32 @@ import strategy
 
 STATE_PATH = Path.home() / ".quiet-trend-forex.json"
 KRAKEN_OHLC = "https://api.kraken.com/0/public/OHLC"
-DEFAULT_BASE = "https://predicted.gg"
+DEFAULT_BASE = "https://api.predicted.gg"  # venue API host; the bare domain serves the web app, not JSON
 ASSUMED_EQUITY = 100_000.0  # paper starting balance, dry-run fallback only
+
+
+def venue_symbol(symbol: str) -> str:
+    """Strategy names pairs EUR-USD; the venue lists EUR-USD.KRAKEN."""
+    return symbol if symbol.endswith(".KRAKEN") else symbol + ".KRAKEN"
+
+
+def plain_symbol(symbol: str) -> str:
+    """Inverse of venue_symbol, for matching position rows back."""
+    return symbol[:-len(".KRAKEN")] if symbol.endswith(".KRAKEN") else symbol
+
+
+def usd_per_unit(symbol: str, price: float) -> float:
+    """Dollar value of one base-currency unit at the quoted price.
+
+    EUR-USD at 1.07: one euro is $1.07.  USD-CAD at 1.44: the base is
+    the dollar itself, so one unit is $1 however the pair is quoted.
+    """
+    base, _, quote = plain_symbol(symbol).partition("-")
+    if quote == "USD":
+        return price
+    if base == "USD":
+        return 1.0
+    raise ValueError(f"{symbol}: no USD leg to size against")
 
 
 # ---------------------------------------------------------------- state
@@ -64,7 +89,7 @@ def save_state(state: dict) -> None:
 
 
 def race_commit() -> str:
-    env = os.environ.get("RACE_COMMIT", "").strip()
+    env = (os.environ.get("RACE_COMMIT8") or os.environ.get("RACE_COMMIT") or "").strip()
     if env:
         return env[:8]
     try:
@@ -101,23 +126,35 @@ class Venue:
                 "User-Agent": "quiet-trend-forex/2",
             },
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-        return json.loads(raw) if raw.strip() else {}
+        # Reads retry on truncated transports; orders do not, because a
+        # half-read reply may still mean the venue took the slice.
+        attempts = 4 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw = resp.read().decode("utf-8", "replace")
+                return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError:
+                raise
+            except Exception:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(2 * (attempt + 1))
 
     def account(self):
-        return self._call("GET", "/api/account")
+        return self._call("GET", "/v1/account")
 
     def positions(self):
-        return self._call("GET", "/api/positions")
+        return self._call("GET", "/v1/positions")
 
     def place_forex(self, symbol: str, side: str, qty: float, tag: str):
-        return self._call("POST", "/api/orders", {
-            "symbol": symbol,
+        return self._call("POST", "/v1/orders", {
+            "symbol": venue_symbol(symbol),
             "side": side,
             "qty": f"{qty:.4f}",
             "type": "market",
-            "asset_class": "forex",
+            "asset_class": "fx",
+            "time_in_force": "gtc",
             "client_order_id": tag,
         })
 
@@ -164,7 +201,7 @@ def current_weights(payload, equity: float,
     if equity <= 0:
         return weights
     for row in position_rows(payload):
-        symbol = str(row.get("symbol", "")).upper()
+        symbol = plain_symbol(str(row.get("symbol", "")).upper())
         if symbol not in strategy.PAIRS:
             continue
         qty = _dig_number(row, ("qty", "quantity", "units", "shares")) or 0.0
@@ -178,7 +215,7 @@ def current_weights(payload, equity: float,
         else:
             price = _dig_number(row, ("current_price", "price", "mark",
                                       "avg_entry_price")) or prices.get(symbol, 0.0)
-            signed = qty * price
+            signed = qty * usd_per_unit(symbol, price)
         weights[symbol] = weights.get(symbol, 0.0) + signed / equity
     return weights
 
@@ -275,7 +312,7 @@ def tick(live: bool) -> int:
     placed = rejected = 0
     for s in slices:
         price = prices[s.symbol]
-        qty = abs(s.notional_usd) / price
+        qty = abs(s.notional_usd) / usd_per_unit(s.symbol, price)
         state["counter"] += 1
         tag = strategy.client_order_id(commit, state["counter"])
         save_state(state)  # burn the number before sending; never reuse a tag
@@ -324,7 +361,7 @@ def status() -> int:
         return 1
     equity = equity_of(account)
     print(f"paper equity ${equity:,.2f}" if equity else f"account: {account}")
-    fx = [r for r in rows if str(r.get("symbol", "")).upper() in strategy.PAIRS]
+    fx = [r for r in rows if plain_symbol(str(r.get("symbol", "")).upper()) in strategy.PAIRS]
     if not fx:
         print("no open forex positions")
     for row in fx:
