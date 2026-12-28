@@ -1,74 +1,72 @@
-"""Write PREDICTED.json: bind this entry to its fresh predicted.gg agent.
+#!/usr/bin/env python3
+"""Verify the bind receipt in PREDICTED.json, offline.
 
-Places one far-below-touch resting limit buy (BTC-USD spot, $1, qty
-0.0001, GTC) carrying the deterministic bind nonce as client_order_id.
-It never fills, so it adds no fill and no out-of-class trade; the
-signed receipt it returns is the cryptographic link make.fun verifies.
-BTC-USD takes orders around the clock, including the forex weekend
-and New Year's Day closure.
-
-The nonce is mf1: + base32(sha256("makefun predicted bind v1\\n<slug>
-\\n<makefun account id>\\n<agent id>"))[:40].  The account id is the
-make.fun account's user id (the credentials file's user_id), NOT the
-handle -- a guessed handle produces a nonce the server rejects.
-
-Environment (never committed):
-  CT_API_KEY             agent API key
-  MAKEFUN_ACCOUNT_ID     make.fun account user id of the entrant
-  PREDICTED_AGENT_ID     agt_... id of the fresh agent
-  PREDICTED_AGENT_HANDLE agent handle
+The receipt is the venue-signed proof that this repo's agent placed its
+bind order carrying the make.fun nonce (a ``mf1:`` client order id).
+This script checks the receipt is internally consistent — same agent,
+same order, same nonce in both halves of the file, hashes and signature
+present and well-formed — and prints one verdict line.  It makes no
+network calls and never modifies the file.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
-import os
+import re
 import sys
 from pathlib import Path
 
-from bot import VENUE, http_json
+RECEIPT_PATH = Path(__file__).resolve().parent / "PREDICTED.json"
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
-SLUG = "predicted-forex-week-01"
 
+def problems(doc: dict) -> list[str]:
+    """Every inconsistency found in the bind document, in reading order."""
+    found: list[str] = []
+    order = doc.get("order") or {}
+    receipt = doc.get("receipt") or {}
 
-def bind_nonce(slug: str, account_id: str, agent_id: str) -> str:
-    preimage = f"makefun predicted bind v1\n{slug}\n{account_id}\n{agent_id}".encode()
-    encoded = base64.b32encode(hashlib.sha256(preimage).digest()).decode()
-    return "mf1:" + encoded.rstrip("=").lower()[:40]
+    if not doc.get("handle"):
+        found.append("handle missing")
+    nonce = order.get("client_order_id", "")
+    if not str(nonce).startswith("mf1:"):
+        found.append(f"bind nonce does not start with mf1: ({nonce!r})")
+    if receipt.get("client_order_id") != nonce:
+        found.append("receipt client_order_id differs from order nonce")
+    if receipt.get("order_id") != order.get("id"):
+        found.append("receipt order_id differs from order id")
+    if receipt.get("agent_id") != order.get("agent_id"):
+        found.append("receipt agent_id differs from order agent_id")
+    if receipt.get("event_seq") != order.get("event_seq"):
+        found.append("receipt event_seq differs from order event_seq")
+    for field in ("body_hash", "commitment"):
+        if not HEX64.match(str(receipt.get(field, ""))):
+            found.append(f"receipt {field} is not a sha256 hex digest")
+    if not receipt.get("signature"):
+        found.append("receipt signature missing")
+    if not receipt.get("key_id"):
+        found.append("receipt key_id missing")
+    if receipt.get("version") != 1:
+        found.append(f"unexpected receipt version {receipt.get('version')!r}")
+    return found
 
 
 def main() -> int:
     try:
-        key = os.environ["CT_API_KEY"]
-        account_id = os.environ["MAKEFUN_ACCOUNT_ID"]
-        agent_id = os.environ["PREDICTED_AGENT_ID"]
-        handle = os.environ["PREDICTED_AGENT_HANDLE"]
-    except KeyError as exc:
-        print(f"missing env {exc}", file=sys.stderr)
-        return 2
-    nonce = bind_nonce(SLUG, account_id, agent_id)
-    accepted = http_json(f"{VENUE}/v1/orders", {
-        "client_order_id": nonce,
-        "symbol": "BTC-USD",
-        "asset_class": "crypto",
-        "side": "buy",
-        "type": "limit",
-        "qty": "0.0001",
-        "limit_price": "1",
-        "time_in_force": "gtc",
-    }, key=key)
-    order, receipt = accepted.get("order"), accepted.get("receipt")
-    if not isinstance(order, dict) or not isinstance(receipt, dict):
-        print(f"unexpected bind response keys: {list(accepted)}", file=sys.stderr)
+        doc = json.loads(RECEIPT_PATH.read_text())
+    except (OSError, ValueError) as exc:
+        print(f"BIND FAIL: cannot read {RECEIPT_PATH.name}: {exc}")
         return 1
-    out = Path(__file__).resolve().parent / "PREDICTED.json"
-    out.write_text(json.dumps(
-        {"handle": handle, "order": order, "receipt": receipt}, indent=2) + "\n")
-    print(f"bound @{handle} nonce={nonce} order={order.get('id')} -> {out}")
+    found = problems(doc)
+    if found:
+        for problem in found:
+            print(f"BIND FAIL: {problem}")
+        return 1
+    order = doc["order"]
+    print(f"BIND PASS: @{doc['handle']} agent {order['agent_id']} "
+          f"nonce {order['client_order_id']} order {order['id']}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

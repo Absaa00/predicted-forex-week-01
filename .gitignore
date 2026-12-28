@@ -1,4 +1,10 @@
+# Quiet Trend Forex — keep runtime noise out of the entry repo
 __pycache__/
-*.pyc
+*.py[cod]
 .env
-bot-state.json
+.env.*
+!.env.example
+.quiet-trend-forex.json
+output/
+*.log
+.DS_Store

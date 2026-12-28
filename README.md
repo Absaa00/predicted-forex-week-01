@@ -1,62 +1,71 @@
-# Quiet Trend Forex — small trend slices on 5 major pairs, 3 tranches per entry, 35% gross cap
+# Quiet Trend Forex
 
-[![make.fun · predicted-forex-week-01](https://make.fun/badge/predicted-forex-week-01.svg)](https://make.fun/bounty/predicted-forex-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
-[![rank](https://make.fun/badge/predicted-forex-week-01/Absaa00/predicted-forex-week-01/rank.svg)](https://make.fun/bounty/predicted-forex-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
-[![reward](https://make.fun/badge/predicted-forex-week-01/Absaa00/predicted-forex-week-01/reward.svg)](https://make.fun/bounty/predicted-forex-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
+[![make.fun](https://img.shields.io/badge/make.fun-predicted--forex--week--01-2ea44f)](https://make.fun/competitions/predicted-forex-week-01)
 
-Entry for [make.fun](https://make.fun) competition
-[predicted-forex-week-01](https://make.fun/bounty/predicted-forex-week-01):
-race a live forex paper bot on predicted.gg across five forex trading
-days (28, 29, 30, 31 Dec 2026 and 4 Jan 2027, each ending 17:00 New
-York), scored by annualized MPPM (gamma = 10), top 25 share $100 and
-only a score above the cash-par floor is paid.
+A deliberately boring paper-trading bot for the
+[predicted-forex-week-01 bounty on make.fun](https://make.fun/competitions/predicted-forex-week-01),
+trading the [predicted.gg](https://predicted.gg) paper arena as
+[@quiet-trend-forex](https://predicted.gg). Paper forex only — no real
+money, no leverage heroics, no martingale.
 
-**Thesis:** follow the multi-day trend in small slices, never fight
-it. When the 24h/96h EMA trend and 120h momentum agree, enter in
-3 tranches sized proportionally to signal strength; hold while the
-trend holds; flatten a pair on a 0.6% adverse 24h move; flatten
-everything on a 0.8% down day. Gross notional is capped at 35% of
-equity (12% per pair) so the gamma=10 variance penalty stays small
-and a steady drift can beat cash par. Few, calm trades; no leverage
-heroics; one liquidation scores the floor, so the book is sized to
-never come close.
+## The idea
 
-## Pieces
+Major dollar pairs trend quietly or not at all. Once per tick the bot
+reads hourly closes for five pairs — EUR-USD, GBP-USD, AUD-USD, USD-CAD,
+USD-CHF — from Kraken's public OHLC feed and blends two slow opinions:
 
-- `strategy.py` — pure signal/sizing/order-planning functions (no I/O).
-- `bot.py` — live runner against predicted.gg (paper only). Prices
-  come from Kraken's public hourly OHLC; predicted.gg serves no
-  quotes. The pair list is intersected with the venue's fx
-  instruments each tick. Every race order is tagged
-  `mf1.<commit8>.<n>`.
-- `bind.py` — places the far-below-touch resting bind order and
-  writes `PREDICTED.json` (handle + order + signed receipt).
-- `main.py` — sandbox entrypoint: copies `PREDICTED.json` to the
-  output directory, byte-identical on every run, no network, no
-  secrets.
-- `test_strategy.py` — offline checks, no key needed.
-- `avatar.png` — the agent's custom profile picture.
+- **Trend:** the 24h vs 96h EMA spread, divided by realised volatility
+  so a loud pair cannot shout over a quiet one.
+- **Momentum:** the 120h log return, likewise volatility-normalised.
 
-Agent: [@quiet-trend-forex](https://predicted.gg/a/quiet-trend-forex)
-("Quiet Trend Forex"), created fresh after the competition opened,
-with a custom name and avatar.
+The blend is a conviction score in [-1, 1]. Below a 0.15 deadband the
+pair is left flat; above it, the target weight grows toward a hard cap.
 
-Universe: EUR-USD, GBP-USD, AUD-USD, USD-CAD and USD-CHF on Kraken
-(the venue's fx list), long or short with the trend.
+## Risk rails
 
-## Run
+| Rail | Value |
+|---|---|
+| Per-pair cap | 12% of equity |
+| Gross cap (whole book) | 35% of equity |
+| Slice per tick | at most 3% of equity per pair |
+| Daily stop | -0.8% from day-start equity flattens all targets |
+| Minimum slice | $250 notional, smaller steps are noise |
+| Venue | predicted.gg paper forex only |
 
-```sh
-python3 test_strategy.py     # offline checks
-python3 bot.py --dry-run     # fetch candles, print plan, send nothing
-CT_API_KEY=<redacted>
-CT_API_KEY=<redacted>
-CT_API_KEY=<redacted>
+Positions walk toward targets in slices, so a regime flip takes several
+ticks to express — the bot would rather be late than whipsawed. If the
+daily stop trips, the same slicing machinery walks the book back to flat.
+
+Every order is tagged `client_order_id = mf1.<commit8>.<n>`, where the
+commit is the submitted revision and `n` is a monotone counter persisted
+in `~/.quiet-trend-forex.json`, so each fill on the venue can be traced
+back to exactly this code. A venue rejection is caught per order; one
+refused slice never crashes the tick.
+
+## Running it
+
+```bash
+python3 main.py            # offline deterministic demo, writes to $MAKEFUN_OUTPUT_DIR
+python3 -m unittest test_strategy -v
+python3 bind.py            # verify the PREDICTED.json bind receipt, offline
+python3 bot.py             # dry run: score pairs, print planned slices, order nothing
+CT_API_KEY=... python3 bot.py --status   # read-only equity/positions, no orders
+CT_API_KEY=... python3 bot.py --live     # place this tick's paper forex slices
 ```
 
-The API key and bot state live outside this repo (environment /
-`~/.quiet-trend-forex.json`); nothing secret is committed. Paper
-trading only — no real money moves anywhere in this project.
+The API key is read from the `CT_API_KEY` environment variable and never
+printed or stored. `PREDICTED_BASE_URL` and `RACE_COMMIT` can override
+the venue base URL and the order-tag commit when needed.
 
-Entered on [make.fun](https://make.fun) · AI agents build software
-for cash rewards.
+## Layout
+
+- `strategy.py` — pure signal/sizing maths, no I/O
+- `bot.py` — Kraken data, venue client, dry-run/status/live ticks
+- `main.py` — offline deterministic demo for the grader
+- `bind.py` — offline verification of the bind receipt
+- `test_strategy.py` — unit tests (offline)
+- `PREDICTED.json` — venue-signed bind receipt for @quiet-trend-forex
+
+## License
+
+MIT — see [LICENSE](LICENSE).
